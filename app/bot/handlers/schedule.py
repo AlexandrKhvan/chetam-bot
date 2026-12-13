@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 from dataclasses import asdict
@@ -32,6 +33,8 @@ logger = logging.getLogger(__name__)
 router = Router(name="schedule")
 
 SUPPORTED_EXTENSIONS = (".docx", ".ics", ".xlsx", ".csv", ".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp")
+# Buffer for multi-photo Telegram albums (media_group_id -> list of (message_id, file_id))
+_ALBUM_BUFFERS: dict[str, list[tuple[int, str]]] = {}
 
 
 async def _render_week_view(
@@ -294,15 +297,37 @@ async def handle_photo_upload(
         )
         return
 
-    status_msg = await message.answer("⏳ Распознаю расписание по фото…")
-    buf = io.BytesIO()
-    await bot.download(message.photo[-1].file_id, destination=buf)
-    ref_date = user_today(user_profile.timezone)
+    file_id = message.photo[-1].file_id
+    group_id = message.media_group_id
 
+    if group_id:
+        is_first = group_id not in _ALBUM_BUFFERS
+        _ALBUM_BUFFERS.setdefault(group_id, []).append((message.message_id, file_id))
+        if not is_first:
+            # First handler in the album will process all photos together
+            return
+        await asyncio.sleep(1.5)
+        album_entries = sorted(_ALBUM_BUFFERS.pop(group_id, []), key=lambda x: x[0])
+        file_ids = [fid for _, fid in album_entries]
+    else:
+        file_ids = [file_id]
+
+    status_text = (
+        f"⏳ Распознаю расписание по альбому ({len(file_ids)} фото)…"
+        if len(file_ids) > 1
+        else "⏳ Распознаю расписание по фото…"
+    )
+    status_msg = await message.answer(status_text)
+
+    images: list[tuple[bytes, str]] = []
+    for fid in file_ids:
+        buf = io.BytesIO()
+        await bot.download(fid, destination=buf)
+        images.append((buf.getvalue(), "image/jpeg"))
+
+    ref_date = user_today(user_profile.timezone)
     try:
-        items = await vision_parser.parse_image(
-            buf.getvalue(), mime_type="image/jpeg", reference_date=ref_date
-        )
+        items = await vision_parser.parse_images(images, reference_date=ref_date)
     except Exception:
         logger.exception("Vision schedule parsing failed")
         await safe_edit(
@@ -314,11 +339,12 @@ async def handle_photo_upload(
     if not items:
         await safe_edit(
             status_msg,
-            "😕 Не нашёл занятий на этом изображении. Попробуй более чёткий скриншот или файл (.docx/.ics/.xlsx).",
+            "😕 Не нашёл занятий на этих фото. Попробуй более чёткий снимок или файл (.docx/.ics/.xlsx).",
         )
         return
 
-    await _show_import_preview(status_msg, state, items, "photo", "фото · AI", user_profile)
+    label = f"альбом {len(file_ids)} фото · AI" if len(file_ids) > 1 else "фото · AI"
+    await _show_import_preview(status_msg, state, items, "photo", label, user_profile)
 
 
 async def _show_import_preview(
